@@ -5,7 +5,7 @@ using Dsw2025Tpi.Domain.Interfaces;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 
 namespace Dsw2025Tpi.Application.Services
@@ -35,7 +35,6 @@ namespace Dsw2025Tpi.Application.Services
                 user = await _repository.First<Customer>(u => u.CustomerId == finalCustomerId);
             }
 
-            // Validación del cliente corregida
             if (user == null)
                 throw new BadRequestException($"No existe el cliente '{finalCustomerId}'");
 
@@ -46,12 +45,10 @@ namespace Dsw2025Tpi.Application.Services
             var orderItems = new List<OrderItem>();
             var productNames = new Dictionary<Guid, string>();
 
-            // Nuevas colecciones para la validación previa
             var validatedItems = new List<(OrderItemModel.Request Request, Product Product)>();
             var productsById = new Dictionary<Guid, Product>();
             var requestedQuantities = new Dictionary<Guid, int>();
 
-            // 1. Fase de Validación de Stock
             foreach (var item in request.OrderItems)
             {
                 if (!productsById.TryGetValue(item.ProductId, out var product))
@@ -82,14 +79,12 @@ namespace Dsw2025Tpi.Application.Services
                 Date = DateTime.Now,
                 ShippingAddress = request.ShippingAddress,
                 BillingAddress = request.BillingAddress,
-                Note = request.Notes ?? ""
+                Note = request.Notes ?? "",
+                Status = OrderStatus.Pending
             };
-
-            order.Status = OrderStatus.Pending;
 
             await _repository.Add(order);
 
-            // 2. Fase de Persistencia y Descuento de Stock
             foreach (var validatedItem in validatedItems)
             {
                 var item = validatedItem.Request;
@@ -121,24 +116,22 @@ namespace Dsw2025Tpi.Application.Services
             order.OrderItems = orderItems;
             await _repository.Update(order);
 
-            string customerName = user != null ? user.Name : "Cliente (Nombre no disponible)";
-
             return new OrderModel.OrderResponse(
-                    order.Id,
-                    order.Date,
-                    order.OrderItems.Select(i => new OrderItemModel.Response(
-                          i.ProductId,
-                          productNames.ContainsKey(i.ProductId) ? productNames[i.ProductId] : "Producto",
-                          i.Quantity,
-                          i.UnitPrice,
-                          i.SubTotal
-                    )).ToList(),
-                    order.ShippingAddress,
-                    order.BillingAddress,
-                    order.Note,
-                    order.TotalAmount,
-                    order.Status.ToString(),
-                    order.Customer != null ? order.Customer.Name : "Cliente Simulado"
+                order.Id,
+                order.Date,
+                order.OrderItems.Select(i => new OrderItemModel.Response(
+                    i.ProductId,
+                    productNames.ContainsKey(i.ProductId) ? productNames[i.ProductId] : "Producto",
+                    i.Quantity,
+                    i.UnitPrice,
+                    i.SubTotal
+                )).ToList(),
+                order.ShippingAddress,
+                order.BillingAddress,
+                order.Note,
+                order.TotalAmount,
+                order.Status.ToString(),
+                order.Customer != null ? order.Customer.Name : "Cliente Simulado"
             );
         }
 
@@ -154,49 +147,9 @@ namespace Dsw2025Tpi.Application.Services
                 throw new NoContentException("There aren't orders in the Data Base.");
             }
 
-            // Normalizamos el texto de búsqueda
-            var normalizedSearch = string.IsNullOrWhiteSpace(search)
-                ? null
-                : search.Trim().ToLower();
-
-            var allOrders = await _repository.GetFiltered<Order>(o =>
-                // 1) Filtro por estado (sigue igual)
-                (string.IsNullOrWhiteSpace(status) || o.Status.ToString() == status) &&
-
-                // 2) Filtro por cliente específico (sigue igual)
-                (!customer.HasValue || o.CustomerId == customer.Value) &&
-
-                // 3) Filtro de búsqueda general (por todo MENOS estado)
-                (
-                    normalizedSearch == null ||                     // si no hay search, no filtra
-                                                                    // Id de la orden
-                    o.Id.ToString().ToLower().Contains(normalizedSearch) ||
-
-                    // Nombre del cliente
-                    (o.Customer != null &&
-                     o.Customer.Name != null &&
-                     o.Customer.Name.ToLower().Contains(normalizedSearch)) ||
-
-                    // Direcciones
-                    (!string.IsNullOrEmpty(o.ShippingAddress) &&
-                     o.ShippingAddress.ToLower().Contains(normalizedSearch)) ||
-
-                    (!string.IsNullOrEmpty(o.BillingAddress) &&
-                     o.BillingAddress.ToLower().Contains(normalizedSearch)) ||
-
-                    // Nota de la orden
-                    (!string.IsNullOrEmpty(o.Note) &&
-                     o.Note.ToLower().Contains(normalizedSearch)) ||
-
-                    // Productos de la orden: nombre o SKU
-                    o.OrderItems.Any(item =>
-                        item.Product != null && (
-                            (!string.IsNullOrEmpty(item.Product.Name) &&
-                             item.Product.Name.ToLower().Contains(normalizedSearch)) ||
-                            (!string.IsNullOrEmpty(item.Product.Sku) &&
-                             item.Product.Sku.ToLower().Contains(normalizedSearch))
-                        ))
-                ),
+            var predicate = BuildOrderFilter(search, status, customer);
+            var allOrders = await _repository.GetFiltered<Order>(
+                predicate,
                 $"{nameof(Order.OrderItems)}",
                 $"{nameof(Order.OrderItems)}.{nameof(OrderItem.Product)}",
                 $"{nameof(Order.Customer)}"
@@ -211,23 +164,7 @@ namespace Dsw2025Tpi.Application.Services
                 .OrderBy(o => o.Date)
                 .Skip((pageNumber - 1) * pageSize)
                 .Take(pageSize)
-                .Select(o => new OrderModel.OrderResponse(
-                    o.Id,
-                    o.Date,
-                    o.OrderItems.Select(item => new OrderItemModel.Response(
-                        item.ProductId,
-                        item.Product.Name,
-                        item.Quantity,
-                        item.UnitPrice,
-                        item.SubTotal = item.Quantity * item.UnitPrice
-                    )).ToList(),
-                    o.ShippingAddress ?? "Sin dirección.",
-                    o.BillingAddress ?? "Sin dirección.",
-                    o.Note!,
-                    o.OrderItems.Sum(item => item.Quantity * item.UnitPrice),
-                    o.Status.ToString(),
-                    o.Customer != null ? o.Customer.Name : "Cliente Simulado"
-                ))
+                .Select(ToResponse)
                 .ToList();
 
             return new PagedModel.PagedResponse<OrderModel.OrderResponse>(
@@ -235,17 +172,108 @@ namespace Dsw2025Tpi.Application.Services
                 pageSize,
                 total,
                 pagedOrders
-        );
+            );
         }
+
+        private static Expression<Func<Order, bool>> BuildOrderFilter(
+            string? search,
+            string? status,
+            Guid? customer)
+        {
+            Expression<Func<Order, bool>> predicate = o => true;
+
+            if (!string.IsNullOrWhiteSpace(status))
+                predicate = Combine(predicate, o => o.Status.ToString() == status, Expression.AndAlso);
+
+            if (customer.HasValue)
+            {
+                var customerId = customer.Value;
+                predicate = Combine(predicate, o => o.CustomerId == customerId, Expression.AndAlso);
+            }
+
+            var term = NormalizeSearch(search);
+            if (term is not null)
+            {
+                var textFilter = Combine(MatchesCustomerOrId(term), MatchesAddressesOrNote(term), Expression.OrElse);
+                var searchFilter = Combine(textFilter, MatchesProducts(term), Expression.OrElse);
+                predicate = Combine(predicate, searchFilter, Expression.AndAlso);
+            }
+
+            return predicate;
+        }
+
+        private static Expression<Func<Order, bool>> MatchesCustomerOrId(string term) =>
+            o => o.Id.ToString().ToLower().Contains(term) ||
+                 (o.Customer != null && o.Customer.Name != null && o.Customer.Name.ToLower().Contains(term));
+
+        private static Expression<Func<Order, bool>> MatchesAddressesOrNote(string term) =>
+            o => (!string.IsNullOrEmpty(o.ShippingAddress) && o.ShippingAddress.ToLower().Contains(term)) ||
+                 (!string.IsNullOrEmpty(o.BillingAddress) && o.BillingAddress.ToLower().Contains(term)) ||
+                 (!string.IsNullOrEmpty(o.Note) && o.Note.ToLower().Contains(term));
+
+        private static Expression<Func<Order, bool>> MatchesProducts(string term) =>
+            o => o.OrderItems.Any(item =>
+                item.Product != null && (
+                    (!string.IsNullOrEmpty(item.Product.Name) && item.Product.Name.ToLower().Contains(term)) ||
+                    (!string.IsNullOrEmpty(item.Product.Sku) && item.Product.Sku.ToLower().Contains(term))
+                ));
+
+        private static Expression<Func<Order, bool>> Combine(
+            Expression<Func<Order, bool>> left,
+            Expression<Func<Order, bool>> right,
+            Func<Expression, Expression, BinaryExpression> merge)
+        {
+            var parameter = Expression.Parameter(typeof(Order), "o");
+            var leftBody = new ParameterReplacer(left.Parameters[0], parameter).Visit(left.Body)!;
+            var rightBody = new ParameterReplacer(right.Parameters[0], parameter).Visit(right.Body)!;
+            return Expression.Lambda<Func<Order, bool>>(merge(leftBody, rightBody), parameter);
+        }
+
+        private sealed class ParameterReplacer : ExpressionVisitor
+        {
+            private readonly ParameterExpression _source;
+            private readonly ParameterExpression _target;
+
+            public ParameterReplacer(ParameterExpression source, ParameterExpression target)
+            {
+                _source = source;
+                _target = target;
+            }
+
+            protected override Expression VisitParameter(ParameterExpression node) =>
+                node == _source ? _target : base.VisitParameter(node);
+        }
+
+        private static string? NormalizeSearch(string? search) =>
+            string.IsNullOrWhiteSpace(search) ? null : search.Trim().ToLower();
+
+        private static OrderModel.OrderResponse ToResponse(Order o) =>
+            new(
+                o.Id,
+                o.Date,
+                o.OrderItems.Select(item => new OrderItemModel.Response(
+                    item.ProductId,
+                    item.Product.Name,
+                    item.Quantity,
+                    item.UnitPrice,
+                    item.SubTotal = item.Quantity * item.UnitPrice
+                )).ToList(),
+                o.ShippingAddress ?? "Sin dirección.",
+                o.BillingAddress ?? "Sin dirección.",
+                o.Note!,
+                o.OrderItems.Sum(item => item.Quantity * item.UnitPrice),
+                o.Status.ToString(),
+                o.Customer != null ? o.Customer.Name : "Cliente Simulado"
+            );
 
         public async Task<OrderModel.OrderResponse?> GetOrderById(Guid id)
         {
-            if(id == Guid.Empty || _repository is null)
+            if (id == Guid.Empty || _repository is null)
             {
                 throw new NotFoundException("There isn't a order with the provided ID.");
             }
 
-            var order = await _repository.GetById<Order>(id,nameof(Order.OrderItems),$"{nameof(Order.OrderItems)}.{nameof(OrderItem.Product)}");
+            var order = await _repository.GetById<Order>(id, nameof(Order.OrderItems), $"{nameof(Order.OrderItems)}.{nameof(OrderItem.Product)}");
 
             if (order is null)
             {
@@ -253,21 +281,21 @@ namespace Dsw2025Tpi.Application.Services
             }
 
             return new OrderModel.OrderResponse(
-                    order.Id,
-                    order.Date,
-                    order.OrderItems.Select(item => new OrderItemModel.Response(
-                        item.ProductId,
-                        item.Product.Name,
-                        item.Quantity,
-                        item.UnitPrice,
-                        item.SubTotal = item.Quantity * item.UnitPrice
-                    )).ToList(),
-                    order.ShippingAddress,
-                    order.BillingAddress,
-                    order.Note!,
-                    order.OrderItems.Sum(item => item.Quantity * item.UnitPrice),
-                    order.Status.ToString(),
-                    order.Customer != null ? order.Customer.Name : "Cliente Simulado"
+                order.Id,
+                order.Date,
+                order.OrderItems.Select(item => new OrderItemModel.Response(
+                    item.ProductId,
+                    item.Product.Name,
+                    item.Quantity,
+                    item.UnitPrice,
+                    item.SubTotal = item.Quantity * item.UnitPrice
+                )).ToList(),
+                order.ShippingAddress,
+                order.BillingAddress,
+                order.Note!,
+                order.OrderItems.Sum(item => item.Quantity * item.UnitPrice),
+                order.Status.ToString(),
+                order.Customer != null ? order.Customer.Name : "Cliente Simulado"
             );
         }
 
@@ -290,8 +318,7 @@ namespace Dsw2025Tpi.Application.Services
             return new UpdateOrderStatusModel.UpdateOrderStatusResponse(
                 orderUpdate.Id,
                 orderUpdate.Status
-                );
+            );
         }
     }
 }
-
